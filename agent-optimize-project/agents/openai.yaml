@@ -1,0 +1,4 @@
+interface:
+  display_name: "面向 Agent 优化项目"
+  short_description: "减少 Agent 上下文和交互轮次，优化鉴权、性能与内存，修复故障并清理旧实现"
+  default_prompt: "请用 $agent-optimize-project 面向 Agent 全面优化当前项目，修复问题、清理历史包袱并验证前后效果。"
