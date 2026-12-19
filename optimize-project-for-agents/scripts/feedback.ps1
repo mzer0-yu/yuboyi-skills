@@ -1,16 +1,20 @@
-#requires -Version 7.2
+﻿#requires -Version 5.1
 
 <#
 .SYNOPSIS
-从项目根目录追加一次本地技能反馈，或按版本只读汇总。
+在技能所在机器追加一次本地反馈，或按版本只读汇总。
 .DESCRIPTION
-需要 PowerShell 7.2+。按已有证据填写，不为反馈重跑测试。
+支持 Windows PowerShell 5.1 和 PowerShell 7。按已有证据填写，不为反馈重跑测试。
 Checks、Refactor、Cleanup 和 Rules 已检查且无异常用 ok，不适用用 na，未评估可省略（unknown）。
-脚本按项目路径的哈希区分项目，按 SKILL.md 的哈希区分版本。
+脚本按项目路径或显式标识的哈希区分项目，按 SKILL.md 的哈希区分版本。
 首次有效写入时在技能库旁创建 skill-feedback/optimize-project-for-agents.jsonl。
 只读任务不追加。写入失败不阻塞项目交付。禁止上传反馈数据。
 .PARAMETER Result
 追加记录时传 done（完成）、partial（部分完成）或 blocked（受阻）。
+.PARAMETER ProjectId
+可选。省略时从本地项目根目录运行。远程项目可在本地任意目录传入稳定、非敏感的项目别名。
+首尾空白忽略，区分大小写，不解析路径或连接远端。不同远端项目使用不同别名，同一项目复用同一别名。
+记录仅保存标识的哈希。汇总仍覆盖全部项目。
 .PARAMETER Scope
 full 表示全面优化（默认），focused 表示专项。
 .PARAMETER Checks
@@ -47,6 +51,8 @@ trends 按任务结果、指标和方向计数，如 done.ms.down。up、down、
 .EXAMPLE
 ./feedback.ps1 -Result partial -Checks slow -Metrics @{check_s=24; repeats=2; calls=6,4; ms=145,92} -Finding '重复构建两次'
 .EXAMPLE
+./feedback.ps1 -Result done -ProjectId bench01-export -Scope focused
+.EXAMPLE
 ./feedback.ps1 -Summary
 #>
 [CmdletBinding()]
@@ -61,13 +67,41 @@ param(
     [switch]$Critical,
     [hashtable]$Metrics = @{},
     [string]$Finding,
-    [string]$Suggestion
+    [string]$Suggestion,
+    [string]$ProjectId
 )
 
 $ErrorActionPreference = 'Stop'
 function Get-FeedbackId([string]$Value) {
     $bytes = [Text.Encoding]::UTF8.GetBytes($Value)
-    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).Substring(0,16)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash($bytes),0,8).Replace('-','') }
+    finally { $sha.Dispose() }
+}
+
+function Test-FeedbackLink([IO.FileSystemInfo]$Item) {
+    try { return ([IO.File]::GetAttributes($Item.FullName) -band [IO.FileAttributes]::ReparsePoint) -ne 0 }
+    catch [IO.FileNotFoundException] { return $false }
+    catch [IO.DirectoryNotFoundException] { return $false }
+}
+
+function Resolve-FeedbackDirectory([IO.DirectoryInfo]$Directory) {
+    for ($depth = 0; $depth -lt 40; $depth++) {
+        if (!(Test-FeedbackLink $Directory)) { return $Directory }
+        $target = @((Get-Item -LiteralPath $Directory.FullName -Force).Target)[0]
+        if (!$target) { throw 'Cannot resolve skill directory' }
+        $Directory = [IO.DirectoryInfo]::new([IO.Path]::Combine($Directory.Parent.FullName, $target))
+    }
+    throw 'Too many directory links'
+}
+
+function ConvertTo-FeedbackMap($Object) {
+    if ($Object -isnot [pscustomobject]) { throw 'Expected JSON object' }
+    $map = @{}
+    foreach ($property in $Object.psobject.Properties) {
+        $map[$property.Name] = $property.Value
+    }
+    return $map
 }
 
 function Assert-FeedbackMetrics($Metrics) {
@@ -83,7 +117,7 @@ function Assert-FeedbackMetrics($Metrics) {
         if ($values.Count -ne $n) { throw 'Wrong measurement shape' }
         foreach ($x in $values) {
             if (($x -isnot [int] -and $x -isnot [long] -and $x -isnot [double] -and $x -isnot [decimal]) -or
-                ![double]::IsFinite($x) -or $x -lt 0) { throw 'Expected finite nonnegative metric' }
+                [double]::IsNaN($x) -or [double]::IsInfinity($x) -or $x -lt 0) { throw 'Expected finite nonnegative metric' }
         }
     }
 }
@@ -91,16 +125,14 @@ function Assert-FeedbackMetrics($Metrics) {
 # Never use the project working directory as a log destination.
 $stage = 'storage'
 try {
-    $skill = [IO.DirectoryInfo]::new($PSScriptRoot).Parent
-    if ($skill.LinkTarget) { $skill = $skill.ResolveLinkTarget($true) }
+    $skill = Resolve-FeedbackDirectory ([IO.DirectoryInfo]::new($PSScriptRoot).Parent)
     # Keep history beside the installed skill collection, regardless of its name.
-    $library = $skill.Parent
-    if ($library.LinkTarget) { $library = $library.ResolveLinkTarget($true) }
+    $library = Resolve-FeedbackDirectory $skill.Parent
     $base = $library.Parent
     if (!$base -or !$base.Exists) { throw 'No local storage parent' }
     $dir = [IO.DirectoryInfo]::new([IO.Path]::Combine($base.FullName, 'skill-feedback'))
     $file = [IO.FileInfo]::new([IO.Path]::Combine($dir.FullName, 'optimize-project-for-agents.jsonl'))
-    if ($dir.LinkTarget -or $file.LinkTarget -or [IO.File]::Exists($dir.FullName) -or
+    if ((Test-FeedbackLink $dir) -or (Test-FeedbackLink $file) -or [IO.File]::Exists($dir.FullName) -or
         [IO.Directory]::Exists($file.FullName)) { throw 'Unexpected feedback path' }
 
     if ($Summary) {
@@ -119,7 +151,8 @@ try {
         foreach ($line in [IO.File]::ReadLines($file.FullName)) {
             # Check the entire record before updating any counters.
             try {
-                $row = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -ErrorAction Stop
+                if ($line -notmatch '^\s*\{') { throw 'Expected record' }
+                $row = ConvertTo-FeedbackMap (ConvertFrom-Json -InputObject $line -ErrorAction Stop)
                 if ($row -isnot [Collections.IDictionary] -or
                     ($row.schema -isnot [int] -and $row.schema -isnot [long]) -or $row.schema -ne 1 -or
                     $row.version -isnot [string] -or $row.version -notmatch '^[0-9A-F]{16}\z' -or
@@ -132,7 +165,10 @@ try {
                         throw "Invalid feedback field $field"
                     }
                 }
-                if ($row.Contains('metrics')) { Assert-FeedbackMetrics $row.metrics }
+                if ($row.Contains('metrics')) {
+                    $row.metrics = ConvertTo-FeedbackMap $row.metrics
+                    Assert-FeedbackMetrics $row.metrics
+                }
             } catch { $bad++; continue }
             $v = $row.version
             if (!$stats[$v]) { $stats[$v] = @{runs=0; critical=0; results=@{}; issues=@{}; measured=@{}; trends=@{}} }
@@ -174,9 +210,14 @@ try {
     }
     $stage = 'metadata'
     $version = (Get-FileHash -LiteralPath (Join-Path $skill.FullName 'SKILL.md') -Algorithm SHA256).Hash.Substring(0,16)
-    $root = (Get-Location).ProviderPath
-    if (!$root) { throw 'No project root' }
-    if ($IsWindows) { $root = $root.ToLowerInvariant() }
+    if ($PSBoundParameters.ContainsKey('ProjectId')) {
+        if ([string]::IsNullOrWhiteSpace($ProjectId)) { return 'feedback_skipped:input' }
+        $root = 'id:' + $ProjectId.Trim()
+    } else {
+        $root = (Get-Location).ProviderPath
+        if (!$root) { throw 'No project root' }
+        if ([IO.Path]::DirectorySeparatorChar -eq '\') { $root = $root.ToLowerInvariant() }
+    }
     $record = [ordered]@{
         schema=1; utc=[datetime]::UtcNow.ToString('o'); version=$version; project=(Get-FeedbackId $root)
         scope=$Scope; result=$Result; critical=($Critical.IsPresent -or $Cleanup -eq 'deleted')
@@ -192,7 +233,7 @@ try {
     }
     $dir.Refresh()
     $file.Refresh()
-    if (!$dir.Exists -or $dir.LinkTarget -or $file.LinkTarget) { throw 'Unexpected feedback path' }
+    if (!$dir.Exists -or (Test-FeedbackLink $dir) -or (Test-FeedbackLink $file)) { throw 'Unexpected feedback path' }
 
     $stage = 'append'
     $stream = [IO.File]::Open($file.FullName, 'Append', 'Write', 'Read')

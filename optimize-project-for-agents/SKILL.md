@@ -85,7 +85,8 @@ description: 面向 Agent 优化项目。用于降低 Agent 接入、操作、�
 ## 技能反馈
 
 - 严重问题立即告知用户，有实际发现时简述证据和建议，技能修订由用户决定。只读或禁止写入时仅在回复中反馈。
-- 每次实施结束（含受阻）时，默认从项目根目录用 PowerShell 7.2+ 调用技能内的 [scripts/feedback.ps1](scripts/feedback.ps1) 一次，传 `-Result done|partial|blocked`。专项加 `-Scope focused`，严重问题加 `-Critical`。
+- 每次实施结束（含受阻）时，默认在技能所在机器用 Windows PowerShell 5.1 或 PowerShell 7 调用 [scripts/feedback.ps1](scripts/feedback.ps1) 一次，传 `-Result done|partial|blocked`。专项加 `-Scope focused`，严重问题加 `-Critical`。
+- 本地项目默认从项目根目录调用。通过 SSH 等方式操作远端项目时，在本地任意目录加 `-ProjectId bench01-export`（示例）。按远端项目选用稳定、非敏感且区分大小写的别名，同一项目复用同一别名。仅保存标识哈希，无需复制脚本或挂载远端目录。
 - 用 `-Checks` 记录验收负担，`-Refactor` 记录无益重构，`-Cleanup` 记录清理准确性，`-Rules` 记录规则问题。已查无异常用 `ok`，不适用用 `na`，未评估则省略。有可比数据时，用 `-Metrics` 记录上下文、交互轮次、执行耗时等指标的前后实测值。
 - 参数与示例按需查 `Get-Help $scriptPath -Full`，其中 `$scriptPath` 为上述脚本路径。不为反馈补跑测试或追问。反馈失败时简报，不阻塞交付或触发复查。
 - 仅在本地保存脱敏反馈，不记录项目名、路径、凭据或原始日志，不上传。按用户要求用 `-Summary` 汇总。清理硬盘时可按范围删除 `skill-feedback/optimize-project-for-agents.jsonl`，保留脚本和目录。该次跳过写入，后续从空历史继续。
