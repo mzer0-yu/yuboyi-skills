@@ -36,7 +36,7 @@ write_mb（窗口内写入量）、writes_s（每秒写入次数）、flushes_s�
 .PARAMETER Suggestion
 可行的改进建议，最多 160 字符。无建议时省略。技能修订由用户决定。
 .PARAMETER Summary
-按版本汇总任务结果、问题、测量覆盖和指标变化。异常记录整条跳过，计入 skipped。只读，不创建存储。仅在用户要求时使用。
+按版本汇总任务结果、问题、测量覆盖和指标变化。允许旧记录缺少可选字段。严重标记须为布尔值，任务结果、范围和评价须符合写入时的取值规则。异常记录整条跳过，计入 skipped。只读，不创建存储。仅在用户要求时使用。
 trends 按任务结果、指标和方向计数，如 done.ms.down。up、down、same 表示上升、下降、持平。
 结合任务完成情况、测量波动和资源取舍判断效果。
 .OUTPUTS
@@ -109,13 +109,28 @@ try {
         if (!(Test-Path -LiteralPath $file.FullName -ErrorAction Stop)) {
             return (@{versions=$stats; skipped=$bad} | ConvertTo-Json -Compress)
         }
+        # Reuse the writer's accepted values, once per summary.
+        $allowed = @{}
+        foreach ($field in 'result','scope','checks','refactor','cleanup','rules') {
+            $rule = $PSCmdlet.MyInvocation.MyCommand.Parameters[$field].Attributes |
+                Where-Object { $_ -is [System.Management.Automation.ValidateSetAttribute] }
+            $allowed[$field] = $rule.ValidValues
+        }
         foreach ($line in [IO.File]::ReadLines($file.FullName)) {
             # Check the entire record before updating any counters.
             try {
                 $row = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -ErrorAction Stop
-                if ($row -isnot [Collections.IDictionary] -or $row.schema -is [array] -or $row.schema -ne 1 -or
-                    $row.version -isnot [string] -or $row.version -notmatch '^[0-9A-F]{16}$') {
+                if ($row -isnot [Collections.IDictionary] -or
+                    ($row.schema -isnot [int] -and $row.schema -isnot [long]) -or $row.schema -ne 1 -or
+                    $row.version -isnot [string] -or $row.version -notmatch '^[0-9A-F]{16}\z' -or
+                    ($row.Contains('critical') -and $row.critical -isnot [bool])) {
                     throw 'Invalid feedback record'
+                }
+                foreach ($field in $allowed.Keys) {
+                    if (!$row.Contains($field)) { continue }
+                    if ($row[$field] -isnot [string] -or $row[$field] -notin $allowed[$field]) {
+                        throw "Invalid feedback field $field"
+                    }
                 }
                 if ($row.Contains('metrics')) { Assert-FeedbackMetrics $row.metrics }
             } catch { $bad++; continue }
@@ -123,8 +138,7 @@ try {
             if (!$stats[$v]) { $stats[$v] = @{runs=0; critical=0; results=@{}; issues=@{}; measured=@{}; trends=@{}} }
             $group = $stats[$v]
             $group.runs++
-            $outcome = ([string]$row.result).ToLowerInvariant()
-            if ($outcome -notin 'done','partial','blocked') { $outcome = 'unknown' }
+            $outcome = if ($row.Contains('result')) { $row.result.ToLowerInvariant() } else { 'unknown' }
             $group.results[$outcome]++
             if ($row.critical) { $group.critical++ }
             foreach ($field in 'checks','refactor','cleanup','rules') {
